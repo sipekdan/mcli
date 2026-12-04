@@ -1,16 +1,16 @@
 //! Mojang version metadata, inheritance resolution, and version subcommands.
 
-use crate::cli::VersionAction;
-use crate::config::{Paths, Result, MANIFEST_URL};
-use crate::http::{download_verified, get_json};
-use crate::launcher::download_game_files;
-use crate::loader::{self, Loader};
-use crate::runtime::ensure_java;
+use crate::core::config::{MANIFEST_URL, Paths, Result};
+use crate::core::http::{download_verified, get_json};
+use crate::core::launcher::download_game_files;
+use crate::core::loader::{self, Loader};
+use crate::core::report::say;
+use crate::core::runtime::ensure_java;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn maven_to_path(coord: &str) -> Option<String> {
     // group:artifact:version[:classifier][@extension]
@@ -94,7 +94,7 @@ pub async fn resolve_blueprint(client: &Client, paths: &Paths, version_id: &str)
     let mut visited = HashSet::new();
 
     loop {
-        crate::config::validate_id(&curr_id)?;
+        crate::core::config::validate_id(&curr_id)?;
         // A malformed third-party profile can otherwise loop forever.
         if !visited.insert(curr_id.clone()) {
             return Err(format!("Circular inheritsFrom reference involving '{}'", curr_id).into());
@@ -198,25 +198,23 @@ pub(crate) fn merge_child(base: &mut Value, child: Value) {
     }
 }
 
+/// Download the official server jar of `version` to `out_path`.
 pub async fn download_server_jar(
     client: &Client,
     paths: &Paths,
     version: &str,
-    output: Option<String>,
-) -> Result<()> {
+    out_path: &Path,
+) -> Result<PathBuf> {
     let version = resolve_alias(client, paths, version).await?;
     let bp = resolve_blueprint(client, paths, &version).await?;
     let server = &bp["downloads"]["server"];
     let Some(url) = server["url"].as_str() else {
-        println!(
-            "[!] No official server JAR listed by Mojang for version {}.",
-            version
-        );
-        return Ok(());
+        return Err(format!("Mojang lists no official server JAR for {version}.").into());
     };
-    let out_path = match output {
-        Some(p) => PathBuf::from(p),
-        None => std::env::current_dir()?.join(format!("minecraft_server.{}.jar", version)),
+    let out_path = if out_path.is_dir() {
+        out_path.join(format!("minecraft_server.{version}.jar"))
+    } else {
+        out_path.to_path_buf()
     };
     download_verified(
         client,
@@ -227,8 +225,8 @@ pub async fn download_server_jar(
         false,
     )
     .await?;
-    println!("[+] Server JAR saved to: {}", out_path.display());
-    Ok(())
+    say!("[+] Server JAR saved to: {}", out_path.display());
+    Ok(out_path)
 }
 
 /// Download everything a version needs to launch (and its Java runtime).
@@ -239,7 +237,29 @@ pub async fn install_version(client: &Client, paths: &Paths, version: &str) -> R
     Ok(())
 }
 
-fn installed_versions(paths: &Paths) -> Vec<String> {
+/// Install a game version, optionally with a mod loader; returns the id.
+pub async fn install(
+    client: &Client,
+    paths: &Paths,
+    version: &str,
+    loader: Loader,
+    loader_version: Option<&str>,
+) -> Result<String> {
+    let version = resolve_alias(client, paths, version).await?;
+    let id = match loader {
+        Loader::Vanilla => {
+            say!("=== Installing Minecraft {} ===", version);
+            version.clone()
+        }
+        l => loader::install(client, paths, l, &version, loader_version).await?,
+    };
+    install_version(client, paths, &id).await?;
+    say!("[+] Installation of {} complete!", id);
+    Ok(id)
+}
+
+/// Installed version ids, newest first.
+pub fn installed_versions(paths: &Paths) -> Vec<String> {
     let mut installed: Vec<String> = fs::read_dir(&paths.versions)
         .into_iter()
         .flatten()
@@ -248,151 +268,96 @@ fn installed_versions(paths: &Paths) -> Vec<String> {
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|id| version_json_path(paths, id).exists())
         .collect();
-    installed.sort_by(|a, b| crate::rules::compare_versions(b, a).then(a.cmp(b)));
+    installed.sort_by(|a, b| crate::core::rules::compare_versions(b, a).then(a.cmp(b)));
     installed
 }
 
-pub async fn handle_version_cmd(
-    action: VersionAction,
-    client: &Client,
-    paths: &Paths,
-) -> Result<()> {
-    match action {
-        VersionAction::List { snapshots, local } => {
-            println!("=== Locally Installed Versions ===");
-            let installed = installed_versions(paths);
-            if installed.is_empty() {
-                println!("None");
-            }
-            for id in &installed {
-                let parent = read_local_version(paths, id)
-                    .and_then(|v| v["inheritsFrom"].as_str().map(String::from));
-                match parent {
-                    Some(p) => println!("  {id}  (on {p})"),
-                    None => println!("  {id}"),
-                }
-            }
+/// Installed versions that inherit from `version` (they would re-download it).
+pub fn dependants(paths: &Paths, version: &str) -> Vec<String> {
+    installed_versions(paths)
+        .into_iter()
+        .filter(|id| {
+            read_local_version(paths, id)
+                .is_some_and(|v| v["inheritsFrom"].as_str() == Some(version))
+        })
+        .collect()
+}
 
-            if !local {
-                println!("\n=== Official Mojang Versions ===");
-                let manifest = fetch_manifest(client).await?;
-                println!(
-                    "Latest Release:  {}",
-                    manifest["latest"]["release"].as_str().unwrap_or("")
-                );
-                println!(
-                    "Latest Snapshot: {}",
-                    manifest["latest"]["snapshot"].as_str().unwrap_or("")
-                );
-                if let Some(vers) = manifest["versions"].as_array() {
-                    let filtered: Vec<&str> = vers
-                        .iter()
-                        .filter(|v| snapshots || v["type"].as_str() == Some("release"))
-                        .filter_map(|v| v["id"].as_str())
-                        .collect();
-                    let preview: Vec<&str> = filtered.iter().copied().take(30).collect();
-                    println!(
-                        "Available: {} ... (+{} more)",
-                        preview.join(", "),
-                        filtered.len().saturating_sub(30)
-                    );
-                }
-            }
-        }
-        VersionAction::Install {
-            version,
-            loader,
-            loader_version,
-        } => {
-            let version = resolve_alias(client, paths, &version).await?;
-            let id = match loader.unwrap_or(Loader::Vanilla) {
-                Loader::Vanilla => {
-                    println!("=== Installing Minecraft {} ===", version);
-                    version.clone()
-                }
-                l => loader::install(client, paths, l, &version, loader_version.as_deref()).await?,
-            };
-            install_version(client, paths, &id).await?;
-            println!("\n[+] Installation of {} complete!", id);
-            if id != version {
-                println!("    Launch it with: mcli run <profile> --version {id}");
-            }
-        }
-        VersionAction::Loaders {
-            loader,
-            version,
-            all,
-        } => {
-            let version = resolve_alias(client, paths, &version).await?;
-            let list = loader::list_versions(client, loader, &version).await?;
-            println!("=== {loader} versions for Minecraft {version} ===");
-            let shown: Vec<_> = list.iter().filter(|v| all || v.stable).collect();
-            let shown = if shown.is_empty() {
-                list.iter().collect()
-            } else {
-                shown
-            };
-            for (i, v) in shown
-                .iter()
-                .take(if all { usize::MAX } else { 20 })
-                .enumerate()
-            {
-                let mut tags = Vec::new();
-                if v.recommended {
-                    tags.push("recommended");
-                }
-                if i == 0 {
-                    tags.push("latest");
-                }
-                if !v.stable {
-                    tags.push("unstable");
-                }
-                let tag = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ({})", tags.join(", "))
-                };
-                println!("  {}{}", v.version, tag);
-            }
-            if !all && shown.len() > 20 {
-                println!("  ... {} more (use --all)", shown.len() - 20);
-            }
-        }
-        VersionAction::Uninstall { version } => {
-            crate::config::validate_id(&version)?;
-            let version_dir = paths.versions.join(&version);
-            if version_dir.exists() {
-                // Children of this version would no longer resolve.
-                let dependants: Vec<String> = installed_versions(paths)
-                    .into_iter()
-                    .filter(|id| {
-                        read_local_version(paths, id)
-                            .is_some_and(|v| v["inheritsFrom"].as_str() == Some(&version))
-                    })
-                    .collect();
-                if !dependants.is_empty() {
-                    println!(
-                        "[!] Note: {} inherit from {version} and will re-download it on next launch.",
-                        dependants.join(", ")
-                    );
-                }
-                fs::remove_dir_all(&version_dir)?;
-                println!("[+] Successfully uninstalled Minecraft {}.", version);
-            } else {
-                println!("[!] Version '{}' is not installed locally.", version);
-            }
-        }
-        VersionAction::Server { version, output } => {
-            download_server_jar(client, paths, &version, output).await?;
-        }
+/// Remove a locally installed version to free disk space.
+pub fn uninstall(paths: &Paths, version: &str) -> Result<()> {
+    crate::core::config::validate_id(version)?;
+    let version_dir = paths.versions.join(version);
+    if !version_dir.exists() {
+        return Err(format!("Version '{version}' is not installed.").into());
     }
+    fs::remove_dir_all(&version_dir)?;
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestVersion {
+    pub id: String,
+    /// `release`, `snapshot`, `old_beta`, `old_alpha`.
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VersionList {
+    pub versions: Vec<ManifestVersion>,
+    pub latest_release: String,
+    pub latest_snapshot: String,
+}
+
+/// Every version Mojang publishes, newest first.
+pub async fn list_available(client: &Client) -> Result<VersionList> {
+    let manifest = fetch_manifest(client).await?;
+    Ok(parse_version_list(&manifest))
+}
+
+fn parse_version_list(manifest: &Value) -> VersionList {
+    VersionList {
+        versions: manifest["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                Some(ManifestVersion {
+                    id: v["id"].as_str()?.to_string(),
+                    kind: v["type"].as_str().unwrap_or("release").to_string(),
+                })
+            })
+            .collect(),
+        latest_release: manifest["latest"]["release"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        latest_snapshot: manifest["latest"]["snapshot"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{maven_to_path, merge_child};
+    use super::{maven_to_path, merge_child, parse_version_list};
     use serde_json::json;
+
+    #[test]
+    fn parses_the_version_manifest() {
+        let list = parse_version_list(&json!({
+            "latest": {"release": "1.21.4", "snapshot": "25w02a"},
+            "versions": [
+                {"id": "25w02a", "type": "snapshot"},
+                {"id": "1.21.4", "type": "release"},
+                {"type": "release"}
+            ]
+        }));
+        assert_eq!(list.latest_release, "1.21.4");
+        assert_eq!(list.latest_snapshot, "25w02a");
+        assert_eq!(list.versions.len(), 2);
+        assert_eq!(list.versions[0].kind, "snapshot");
+    }
 
     #[test]
     fn converts_maven_coordinates_to_a_jar_path() {

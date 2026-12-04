@@ -1,7 +1,8 @@
 //! Java runtime discovery and portable Adoptium runtime installation.
 
-use crate::config::{Paths, Result, ADOPTIUM_ARCH, ADOPTIUM_OS};
-use crate::http::{download_verified, extract_zip, file_sha256, get_json};
+use crate::core::config::{ADOPTIUM_ARCH, ADOPTIUM_OS, Paths, Result};
+use crate::core::http::{download_verified, extract_zip, file_sha256, get_json};
+use crate::core::report::say;
 use reqwest::Client;
 use serde_json::Value;
 use std::fs;
@@ -30,16 +31,41 @@ fn find_java_bin(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// A child process that is killed if the job waiting for it is cancelled,
+/// so nothing keeps writing files after the job let go of them.
+pub struct KillOnDrop(pub std::process::Child);
+
+impl KillOnDrop {
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 pub async fn ensure_java(
     client: &Client,
     paths: &Paths,
     blueprint: &Value,
     custom_java: Option<&str>,
 ) -> Result<String> {
-    if let Some(cj) = custom_java {
-        if !cj.is_empty() && cj != "bundled" {
-            return Ok(cj.to_string());
-        }
+    if let Some(cj) = custom_java
+        && !cj.is_empty()
+        && cj != "bundled"
+    {
+        return Ok(cj.to_string());
     }
 
     // Mojang version metadata specifies the Java major required by each game.
@@ -53,14 +79,15 @@ pub async fn ensure_java(
         return Ok(found.to_string_lossy().to_string());
     }
 
-    println!(
+    say!(
         "\n[!] Java {} not found. Downloading Adoptium JRE for {}...",
-        major, ADOPTIUM_OS
+        major,
+        ADOPTIUM_OS
     );
-    fs::create_dir_all(&java_dir)?;
+    fs::create_dir_all(&paths.java)?;
 
     let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
-    let archive_path = java_dir.join(format!("jre{}.{}", major, ext));
+    let archive_path = paths.java.join(format!("jre{}.{}", major, ext));
 
     // Adoptium does not publish every combination: there is no Java 16 JRE
     // (Minecraft 1.17) and no Java 8 build for Apple Silicon. Fall back to a
@@ -89,7 +116,7 @@ pub async fn ensure_java(
     let Some(package) = chosen else {
         return Err(format!(
             "No Java {major} runtime available from Adoptium for {ADOPTIUM_OS}/{ADOPTIUM_ARCH}{}. \
-             Install one yourself and pass --java-bin /path/to/java.",
+             Install one yourself and set the profile's Java path.",
             last_error.map(|e| format!(" ({e})")).unwrap_or_default()
         )
         .into());
@@ -117,25 +144,41 @@ pub async fn ensure_java(
             .into());
         }
     }
-    println!("Extracting Java {}...", major);
+    say!("Extracting Java {}...", major);
 
+    // Extract next to the final folder and move it into place only when
+    // complete, so an interrupted extraction is never taken for a runtime.
+    let staging = paths.java.join(format!(".java{major}.partial"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
     if cfg!(windows) {
-        extract_zip(&archive_path, &java_dir, false)?;
+        let (archive, target) = (archive_path.clone(), staging.clone());
+        tokio::task::spawn_blocking(move || extract_zip(&archive, &target))
+            .await
+            .map_err(|e| e.to_string())??;
     } else {
-        let status = Command::new("tar")
+        let tar = Command::new("tar")
             .args([
                 "-xzf",
                 &archive_path.to_string_lossy(),
                 "-C",
-                &java_dir.to_string_lossy(),
+                &staging.to_string_lossy(),
             ])
-            .status()?;
+            .spawn()?;
+        let status = KillOnDrop(tar).wait().await?;
         if !status.success() {
             return Err(format!("Java archive extraction failed with {status}").into());
         }
     }
+    // Whatever is left in the final folder holds no usable runtime.
+    if java_dir.exists() {
+        fs::remove_dir_all(&java_dir)?;
+    }
+    fs::rename(&staging, &java_dir)?;
     if let Err(error) = fs::remove_file(&archive_path) {
-        eprintln!(
+        say!(
             "[!] Java was extracted, but the temporary archive could not be removed ({}): {}",
             archive_path.display(),
             error
@@ -150,4 +193,22 @@ pub async fn ensure_java(
         let _ = fs::set_permissions(&found, fs::Permissions::from_mode(0o755));
     }
     Ok(found.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_waits_kill_the_process() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let mut guarded = KillOnDrop(child);
+        // Cancel the wait, as aborting a job does.
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), guarded.wait());
+        assert!(wait.await.is_err());
+        drop(guarded);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
 }

@@ -8,9 +8,9 @@
 //! aborts the launch with a clear message instead of handing Minecraft a
 //! literal `${version_type}` and hoping for the best.
 
-use crate::config::{Result, CLASSPATH_SEP, LAUNCHER_NAME, LAUNCHER_VERSION};
-use crate::rules::{rules_allow, Features};
-use serde_json::{json, Value};
+use crate::core::config::{CLASSPATH_SEP, LAUNCHER_NAME, LAUNCHER_VERSION, Result};
+use crate::core::rules::{Features, rules_allow};
+use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -372,9 +372,10 @@ pub(crate) mod tests {
             ]
         );
         assert!(args.jvm.contains(&"-cp".to_string()));
-        assert!(args
-            .jvm
-            .contains(&"-Djava.library.path=natives".to_string()));
+        assert!(
+            args.jvm
+                .contains(&"-Djava.library.path=natives".to_string())
+        );
     }
 
     #[test]
@@ -443,11 +444,11 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "downloads every official version JSON (~50 MB)"]
     async fn every_official_version_resolves_all_placeholders() {
-        use crate::http::{build_http_client, get_json};
+        use crate::core::http::{build_http_client, get_json};
         use futures::stream::{self, StreamExt};
 
         let client = build_http_client().unwrap();
-        let manifest = get_json(&client, crate::config::MANIFEST_URL, None)
+        let manifest = get_json(&client, crate::core::config::MANIFEST_URL, None)
             .await
             .unwrap();
         let entries: Vec<(String, String)> = manifest["versions"]
@@ -495,7 +496,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
             let mut merged = vanilla.clone();
-            crate::version::merge_child(&mut merged, profile);
+            crate::core::version::merge_child(&mut merged, profile);
             check_blueprint(&format!("{meta} {loader}"), &merged, &mut failures);
         }
 

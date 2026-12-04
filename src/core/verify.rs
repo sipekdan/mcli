@@ -4,15 +4,15 @@
 //! Normal launches only check presence and size (one `stat` per file); this
 //! is the full corruption check, run on demand.
 
-use crate::assets::load_assets;
-use crate::config::{validate_id, Paths, Result};
-use crate::files::{plan_game_files, FileEntry, Kind};
-use crate::http::file_sha1;
-use crate::launcher::download_game_files;
-use crate::profile::load_profiles;
-use crate::version::{resolve_alias, resolve_blueprint, version_json_path};
+use crate::core::assets::load_assets;
+use crate::core::config::{Paths, Result, validate_id};
+use crate::core::files::{FileEntry, Kind, plan_game_files};
+use crate::core::http::file_sha1;
+use crate::core::launcher::download_game_files;
+use crate::core::profile::load_profiles_checked;
+use crate::core::report::say;
+use crate::core::version::{resolve_alias, resolve_blueprint, version_json_path};
 use futures::stream::{self, StreamExt};
-use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use std::collections::HashSet;
 use std::fs;
@@ -30,10 +30,10 @@ fn check(entry: &FileEntry) -> Status {
     let Ok(meta) = fs::metadata(&entry.path) else {
         return Status::Missing;
     };
-    if let Some(size) = entry.size {
-        if meta.len() != size {
-            return Status::Damaged(format!("size {} != {size}", meta.len()));
-        }
+    if let Some(size) = entry.size
+        && meta.len() != size
+    {
+        return Status::Damaged(format!("size {} != {size}", meta.len()));
     }
     let Some(expected) = &entry.sha1 else {
         return Status::Unverifiable;
@@ -54,7 +54,7 @@ fn repairable(entry: &FileEntry) -> bool {
 
 pub async fn verify(target: &str, client: &Client, paths: &Paths) -> Result<()> {
     validate_id(target)?;
-    let profiles = load_profiles(paths);
+    let profiles = load_profiles_checked(paths)?;
     let (version, game_dir) = match profiles.get(target) {
         Some(profile) => (
             resolve_alias(client, paths, &profile.version).await?,
@@ -65,25 +65,27 @@ pub async fn verify(target: &str, client: &Client, paths: &Paths) -> Result<()> 
             return Err(format!("No profile or installed version named '{target}'").into());
         }
     };
-    println!("=== Verifying {version} ===");
+    say!("=== Verifying {version} ===");
 
     let blueprint = resolve_blueprint(client, paths, &version).await?;
     let plan = plan_game_files(paths, &blueprint)?;
     let mut entries = plan.files.clone();
-    if plan.launch_jar != plan.parent_jar {
-        // The loader's copy of the client jar must match Mojang's jar too.
-        if let Some(client_jar) = entries.iter().find(|e| e.kind == Kind::ClientJar) {
-            let name = plan
-                .launch_jar
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
-            entries.push(FileEntry {
-                path: plan.launch_jar.clone(),
-                url: String::new(),
-                name: name.unwrap_or_default(),
-                ..client_jar.clone()
-            });
-        }
+    // mcli's link (or copy) of the client jar must match Mojang's jar too. A
+    // jar the version brought itself has no published checksum.
+    if plan.launch_jar != plan.parent_jar
+        && crate::core::files::is_own_launch_jar(&plan.launch_jar, &plan.parent_jar)?
+        && let Some(client_jar) = entries.iter().find(|e| e.kind == Kind::ClientJar)
+    {
+        let name = plan
+            .launch_jar
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        entries.push(FileEntry {
+            path: plan.launch_jar.clone(),
+            url: String::new(),
+            name: name.unwrap_or_default(),
+            ..client_jar.clone()
+        });
     }
     if let Some(assets) = load_assets(client, paths, &blueprint, game_dir.as_deref()).await? {
         entries.extend(assets.objects);
@@ -93,10 +95,7 @@ pub async fn verify(target: &str, client: &Client, paths: &Paths) -> Result<()> 
     let mut seen = HashSet::new();
     entries.retain(|e| seen.insert(e.path.clone()));
 
-    let progress = ProgressBar::new(entries.len() as u64);
-    progress.set_style(ProgressStyle::with_template(
-        "  {spinner:.cyan} {wide_bar:.cyan/blue} {pos}/{len} • {eta}",
-    )?);
+    let mut progress = crate::core::report::Progress::new("Checking files", entries.len() as u64);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut results = stream::iter(entries)
         .map(|entry| {
@@ -131,9 +130,9 @@ pub async fn verify(target: &str, client: &Client, paths: &Paths) -> Result<()> 
             }
         }
     }
-    progress.finish_and_clear();
+    drop(progress);
 
-    println!(
+    say!(
         "Checked {} files: {ok} OK ({:.0} MB hashed), {} damaged, {} missing.",
         ok + unverifiable + missing.len() + damaged.len() + unrepairable.len(),
         bytes as f64 / 1_048_576.0,
@@ -141,33 +140,33 @@ pub async fn verify(target: &str, client: &Client, paths: &Paths) -> Result<()> 
         missing.len(),
     );
     for (entry, reason) in damaged.iter().chain(&unrepairable).take(15) {
-        println!("  damaged: {} ({reason})", entry.name);
+        say!("  damaged: {} ({reason})", entry.name);
     }
     for entry in missing.iter().take(15) {
-        println!("  missing: {}", entry.name);
+        say!("  missing: {}", entry.name);
     }
     if unverifiable > 0 {
-        println!(
+        say!(
             "  {unverifiable} file(s) have no published checksum (old Forge libraries); \
              only their presence and size were checked."
         );
     }
 
     if !damaged.is_empty() || !missing.is_empty() {
-        println!("Repairing...");
+        say!("Repairing...");
         download_game_files(client, paths, &blueprint, game_dir.as_deref()).await?;
-        println!("[+] Repaired {} file(s).", damaged.len() + missing.len());
+        say!("[+] Repaired {} file(s).", damaged.len() + missing.len());
     }
     if !unrepairable.is_empty() {
         return Err(format!(
             "{} file(s) generated by the mod-loader installer are damaged. Reinstall the loader: \
-             mcli version uninstall {version} && mcli version install <mc> --loader <name> --loader-version <version>",
+             remove {version} under Versions, then pick the loader again in Edit profile.",
             unrepairable.len()
         )
         .into());
     }
     if damaged.is_empty() && missing.is_empty() {
-        println!("[+] All files match the official checksums.");
+        say!("[+] All files match the official checksums.");
     }
     Ok(())
 }

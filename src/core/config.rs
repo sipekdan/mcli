@@ -113,15 +113,29 @@ pub struct Paths {
     /// reads it once for migration and otherwise leaves the name free.
     pub legacy_profiles_file: PathBuf,
     pub auth_file: PathBuf,
+    /// Where the former mcui launcher kept accounts, settings and profile
+    /// extras. Moved into `profiles.json` once (`crate::data::migrate_mcui`).
+    pub legacy_mcui_file: PathBuf,
+    /// mcui's profile pictures; removed with `legacy_mcui_file`.
+    pub legacy_mcui_dir: PathBuf,
 }
 
 impl Paths {
+    /// The data directory (`~/.minecraft-cli`). `MCLI_DATA_DIR` overrides it
+    /// (tests, dev runs).
     pub fn new() -> Self {
+        let base = match std::env::var_os("MCLI_DATA_DIR").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".minecraft-cli"),
+        };
+        Self::with_base(base)
+    }
+
+    pub fn with_base(base: PathBuf) -> Self {
         // Keep all managed files under one directory so profiles, caches, and
         // downloaded runtimes can be located consistently on every platform.
-        let base = dirs::home_dir()
-            .expect("Could not find home directory")
-            .join(".minecraft-cli");
         Self {
             versions: base.join("versions"),
             libraries: base.join("libraries"),
@@ -132,6 +146,8 @@ impl Paths {
             profiles_file: base.join("profiles.json"),
             legacy_profiles_file: base.join("launcher_profiles.json"),
             auth_file: base.join("auth.json"),
+            legacy_mcui_file: base.join("mcui.json"),
+            legacy_mcui_dir: base.join("mcui"),
             base,
         }
     }

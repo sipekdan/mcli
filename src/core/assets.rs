@@ -1,8 +1,9 @@
 //! Asset-index synchronization and legacy asset-folder reconstruction.
 
-use crate::config::{Paths, Result};
-use crate::files::{fetch_missing, FileEntry, Kind};
-use crate::http::{download_verified, file_sha1, needs_download};
+use crate::core::config::{Paths, Result};
+use crate::core::files::{FileEntry, Kind, fetch_missing};
+use crate::core::http::{download_verified, file_sha1, needs_download};
+use crate::core::report::say;
 use reqwest::Client;
 use serde_json::Value;
 use std::fs;
@@ -29,7 +30,7 @@ pub async fn load_assets(
         return Ok(None);
     };
     let index_id = index_info["id"].as_str().unwrap_or("legacy");
-    crate::config::validate_id(index_id)?;
+    crate::core::config::validate_id(index_id)?;
     let index_url = index_info["url"].as_str().ok_or("Missing assetIndex url")?;
 
     let index_path = paths
@@ -39,10 +40,11 @@ pub async fn load_assets(
     // Mojang occasionally republishes an index under the same id. The file is
     // small, so re-check it against the version's checksum and refresh it.
     let index_sha1 = index_info["sha1"].as_str();
-    if let Some(expected) = index_sha1 {
-        if index_path.exists() && !file_sha1(&index_path)?.eq_ignore_ascii_case(expected) {
-            fs::remove_file(&index_path)?;
-        }
+    if let Some(expected) = index_sha1
+        && index_path.exists()
+        && !file_sha1(&index_path)?.eq_ignore_ascii_case(expected)
+    {
+        fs::remove_file(&index_path)?;
     }
     download_verified(
         client,
@@ -76,7 +78,7 @@ pub async fn load_assets(
         }
         // Resource names use slash-separated relative paths on every platform.
         for component in key.split('/') {
-            crate::config::validate_id(component)?;
+            crate::core::config::validate_id(component)?;
         }
         let sub = format!("{}/{}", &hash[..2], hash);
         let object = FileEntry {
@@ -130,7 +132,7 @@ pub async fn sync_assets(
         }
     }
     if rebuilt > 0 {
-        println!(
+        say!(
             "Reconstructed {rebuilt} legacy asset files in {}",
             set.game_assets.display()
         );

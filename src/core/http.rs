@@ -1,6 +1,7 @@
 //! Small HTTP and archive helpers shared by downloads and Microsoft login.
 
-use crate::config::{Result, NATIVE_EXTS};
+use crate::core::config::{NATIVE_EXTS, Result};
+use crate::core::report::say;
 use reqwest::Client;
 use serde_json::Value;
 use std::fs::{self, File};
@@ -102,17 +103,15 @@ pub async fn download_verified(
     }
     if path.exists() {
         if !quiet {
-            println!("[!] {} has the wrong size; re-downloading.", path.display());
+            say!("[!] {} has the wrong size; re-downloading.", path.display());
         }
         fs::remove_file(path)?;
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if !quiet {
-        if let Some(name) = path.file_name() {
-            println!("Downloading {}...", name.to_string_lossy());
-        }
+    if !quiet && let Some(name) = path.file_name() {
+        say!("Downloading {}...", name.to_string_lossy());
     }
 
     let mut last_error = None;
@@ -158,11 +157,11 @@ async fn try_download(
         file.flush()?;
     }
 
-    if let Some(expected) = size {
-        if written != expected {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!("size mismatch (expected {expected} bytes, got {written})").into());
-        }
+    if let Some(expected) = size
+        && written != expected
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("size mismatch (expected {expected} bytes, got {written})").into());
     }
 
     if let Some(expected) = sha1 {
@@ -211,13 +210,39 @@ pub fn file_sha256(path: &Path) -> Result<String> {
         .collect())
 }
 
-pub fn extract_zip(archive_path: &Path, target_dir: &Path, only_natives: bool) -> Result<()> {
+pub fn extract_zip(archive_path: &Path, target_dir: &Path) -> Result<()> {
     fs::create_dir_all(target_dir)?;
     let mut archive = zip::ZipArchive::new(File::open(archive_path)?)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
-        if only_natives {
+        let out_path = match entry.enclosed_name() {
+            Some(p) => target_dir.join(p),
+            None => continue,
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(p) = out_path.parent() {
+                fs::create_dir_all(p)?;
+            }
+            io::copy(&mut entry, &mut File::create(&out_path)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Put the native libraries of `archives` into `target_dir` (flat; a later
+/// archive wins on equal names). A game of the same version may be running
+/// from this folder, so a library that is already right is left alone and
+/// a changed one is written aside and renamed over the old file: a loaded
+/// library is never truncated under a running game.
+pub fn extract_natives(archives: &[&Path], target_dir: &Path) -> Result<()> {
+    let mut wanted: std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> = Default::default();
+    for archive_path in archives {
+        let mut archive = zip::ZipArchive::new(File::open(archive_path)?)?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let name = entry.name().to_string();
             // Native archives are untrusted input. Keeping only the file name
             // prevents an archive entry from writing outside `target_dir`.
             if !NATIVE_EXTS.iter().any(|ext| name.ends_with(ext)) || name.starts_with("META-INF") {
@@ -226,22 +251,20 @@ pub fn extract_zip(archive_path: &Path, target_dir: &Path, only_natives: bool) -
             let Some(file_name) = Path::new(&name).file_name() else {
                 continue;
             };
-            let out_path = target_dir.join(file_name);
-            io::copy(&mut entry, &mut File::create(&out_path)?)?;
-        } else {
-            let out_path = match entry.enclosed_name() {
-                Some(p) => target_dir.join(p),
-                None => continue,
-            };
-            if entry.is_dir() {
-                fs::create_dir_all(&out_path)?;
-            } else {
-                if let Some(p) = out_path.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                io::copy(&mut entry, &mut File::create(&out_path)?)?;
-            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            wanted.insert(file_name.to_owned(), bytes);
         }
+    }
+    if !archives.is_empty() {
+        fs::create_dir_all(target_dir)?;
+    }
+    for (file_name, bytes) in wanted {
+        let out_path = target_dir.join(&file_name);
+        if fs::read(&out_path).is_ok_and(|old| old == bytes) {
+            continue;
+        }
+        crate::core::files::write_atomic(&out_path, &bytes, false)?;
     }
     Ok(())
 }

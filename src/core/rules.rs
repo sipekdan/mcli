@@ -5,7 +5,7 @@
 //! otherwise it starts disallowed and every *matching* rule sets the outcome
 //! to its `action`, so the last matching rule wins.
 
-use crate::config::{MOJANG_ARCH, MOJANG_OS};
+use crate::core::config::{MOJANG_ARCH, MOJANG_OS};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -52,15 +52,15 @@ pub fn rules_allow(rules: Option<&Value>, features: &Features) -> bool {
 
 fn rule_matches(rule: &Value, features: &Features) -> bool {
     if let Some(os) = rule.get("os") {
-        if let Some(name) = os["name"].as_str() {
-            if name != MOJANG_OS {
-                return false;
-            }
+        if let Some(name) = os["name"].as_str()
+            && name != MOJANG_OS
+        {
+            return false;
         }
-        if let Some(arch) = os["arch"].as_str() {
-            if arch != MOJANG_ARCH {
-                return false;
-            }
+        if let Some(arch) = os["arch"].as_str()
+            && arch != MOJANG_ARCH
+        {
+            return false;
         }
         if let Some(pattern) = os["version"].as_str() {
             match regex_lite::Regex::new(pattern) {
@@ -70,15 +70,15 @@ fn rule_matches(rule: &Value, features: &Features) -> bool {
         }
         if let Some(range) = os.get("versionRange") {
             let current = os_version();
-            if let Some(min) = range["min"].as_str() {
-                if compare_versions(current, min).is_lt() {
-                    return false;
-                }
+            if let Some(min) = range["min"].as_str()
+                && compare_versions(current, min).is_lt()
+            {
+                return false;
             }
-            if let Some(max) = range["max"].as_str() {
-                if compare_versions(current, max).is_ge() {
-                    return false;
-                }
+            if let Some(max) = range["max"].as_str()
+                && compare_versions(current, max).is_ge()
+            {
+                return false;
             }
         }
     }

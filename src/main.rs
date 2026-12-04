@@ -1,75 +1,47 @@
 //! Program entry point: parse a command, create shared services, and dispatch it.
 
-mod arguments;
-mod assets;
-mod auth;
 mod cli;
-mod config;
-mod files;
-mod http;
-mod launcher;
-mod loader;
-mod profile;
-mod rules;
-mod runtime;
-mod verify;
-mod version;
+mod commands;
+mod core;
+mod data;
+mod game;
+mod mods;
+mod term;
 
 use clap::Parser;
 use cli::{Cli, Commands};
-use config::{Paths, Result};
-use http::build_http_client;
+use core::config::{Paths, Result};
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
+    let cli = Cli::parse();
+    // Everything the backend reports goes to the terminal.
+    let sink: Arc<dyn core::report::Sink> = Arc::new(term::Terminal::default());
+    if let Err(error) = core::report::scope(sink, run(cli)).await {
         eprintln!("Error: {error}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<()> {
     let paths = Paths::new();
-    let client = build_http_client()?;
-
+    if let Err(error) = data::migrate_mcui(&paths) {
+        eprintln!("[!] {error}");
+    }
+    let client = core::http::build_http_client()?;
     match cli.command {
-        Commands::Run {
-            target,
-            overrides,
-            offline,
-            server,
-            port,
-            world,
-            dry_run,
-            detach,
-        } => {
-            let options = launcher::RunOptions {
-                offline,
-                server,
-                port,
-                world,
-                dry_run,
-                detach,
-            };
-            launcher::run_game(target, overrides, options, &client, &paths).await?;
-        }
-        Commands::Profile { action } => {
-            profile::handle_profile_cmd(action, &client, &paths).await?;
-        }
-        Commands::Version { action } => {
-            version::handle_version_cmd(action, &client, &paths).await?;
-        }
-        Commands::Account { action } => {
-            auth::handle_account_cmd(action, &client, &paths).await?;
-        }
-        Commands::Verify { target } => {
-            verify::verify(&target, &client, &paths).await?;
+        Commands::Run(args) => commands::run::run(args, &client, &paths).await,
+        Commands::Profile(action) => commands::profile::handle(action, &client, &paths).await,
+        Commands::Mods(action) => commands::mods::handle(action, &paths),
+        Commands::Account(action) => commands::account::handle(action, &client, &paths).await,
+        Commands::Version(action) => commands::version::handle(action, &client, &paths).await,
+        Commands::Verify { target } => core::verify::verify(&target, &client, &paths).await,
+        Commands::Settings { memory, java } => {
+            commands::settings::handle(&paths, memory.as_deref(), java.as_deref())
         }
         Commands::Server { version, output } => {
-            version::download_server_jar(&client, &paths, &version, output).await?;
+            commands::version::server(&client, &paths, &version, output).await
         }
     }
-
-    Ok(())
 }

@@ -4,16 +4,113 @@
 //! that are missing or have the wrong size (cheap, one `stat` each), while
 //! `verify` additionally re-hashes every file against its official SHA-1.
 
-use crate::config::{validate_id, validate_relative_path, Paths, Result, MOJANG_OS};
-use crate::http::{download_verified, needs_download};
-use crate::rules::{rules_allow, Features};
-use crate::version::maven_to_path;
+use crate::core::config::{MOJANG_OS, Paths, Result, validate_id, validate_relative_path};
+use crate::core::http::{download_verified, needs_download};
+use crate::core::report::say;
+use crate::core::rules::{Features, rules_allow};
+use crate::core::version::maven_to_path;
 use futures::stream::{self, StreamExt};
-use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+/// Marks a child version's client jar as mcli's own link (or copy) of the
+/// parent jar. Only marked jars are ever replaced: a jar without the mark
+/// belongs to the version itself (a jar mod, or one an installer wrote).
+pub fn launch_jar_marker(launch_jar: &std::path::Path) -> PathBuf {
+    with_suffix(launch_jar, ".mcli-link")
+}
+
+/// The marker's name when the files were shared with the mcui launcher.
+fn legacy_launch_jar_marker(launch_jar: &std::path::Path) -> PathBuf {
+    with_suffix(launch_jar, ".mcui-link")
+}
+
+fn with_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Whether `launch_jar` is mcli's link (or copy) of `parent_jar`. Links made
+/// before the marker existed are recognized by being the same file, and
+/// marked now; an old `.mcui-link` marker is renamed.
+pub fn is_own_launch_jar(
+    launch_jar: &std::path::Path,
+    parent_jar: &std::path::Path,
+) -> std::io::Result<bool> {
+    let marker = launch_jar_marker(launch_jar);
+    if marker.exists() {
+        return Ok(true);
+    }
+    let legacy = legacy_launch_jar_marker(launch_jar);
+    if legacy.exists() {
+        std::fs::rename(&legacy, &marker)?;
+        return Ok(true);
+    }
+    if launch_jar.exists() && same_file(launch_jar, parent_jar) {
+        std::fs::write(&marker, "")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Both paths are one file (a hard link). Always false where that cannot be
+/// told cheaply.
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    let _ = (a, b);
+    false
+}
+
+/// Replace `path` with `bytes` in one step: readers see the old file or the
+/// new one, never a half-written one. `private` makes the file readable by
+/// its owner only (Unix), from the moment it exists.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Unique per writer, so two saves never share (or delete) a temp file.
+    let tmp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let result = (|| {
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -175,13 +272,13 @@ pub fn plan_game_files(paths: &Paths, blueprint: &Value) -> Result<GamePlan> {
                 .get("downloads")
                 .and_then(|d| d.get("classifiers"))
                 .and_then(|c| c.get(&key));
-            if let Some(info) = info {
-                if let (Some(url), Some(p)) = (info["url"].as_str(), info["path"].as_str()) {
-                    validate_relative_path(p)?;
-                    let path = paths.libraries.join(p);
-                    if seen_paths.insert(path.clone()) {
-                        files.push(FileEntry::new(path, url, info, name, Kind::Native));
-                    }
+            if let Some(info) = info
+                && let (Some(url), Some(p)) = (info["url"].as_str(), info["path"].as_str())
+            {
+                validate_relative_path(p)?;
+                let path = paths.libraries.join(p);
+                if seen_paths.insert(path.clone()) {
+                    files.push(FileEntry::new(path, url, info, name, Kind::Native));
                 }
             }
         }
@@ -230,7 +327,7 @@ pub async fn fetch_missing(client: &Client, entries: &[FileEntry], label: &str) 
             // publish them with an empty URL.
             return Err(format!(
                 "{} is missing or damaged and has no download URL. Reinstall the mod loader \
-                 (mcli version install <mc> --loader <name> --loader-version <version>).",
+                 (remove it under Versions, then pick the loader again in Edit profile).",
                 entry.name
             )
             .into());
@@ -242,12 +339,9 @@ pub async fn fetch_missing(client: &Client, entries: &[FileEntry], label: &str) 
         return Ok(0);
     }
 
-    println!("Downloading {} {label}...", pending.len());
-    let progress = ProgressBar::new(pending.len() as u64);
-    progress.set_style(ProgressStyle::with_template(
-        "  {spinner:.green} {wide_bar:.green/white} {pos}/{len} • {eta}",
-    )?);
-    progress.enable_steady_tick(std::time::Duration::from_millis(100));
+    say!("Downloading {} {label}...", pending.len());
+    let mut progress =
+        crate::core::report::Progress::new(format!("Downloading {label}"), count as u64);
 
     // Network-bound and independent: bounded concurrency speeds up a first
     // install without overwhelming the CDN or the local connection.
@@ -272,6 +366,5 @@ pub async fn fetch_missing(client: &Client, entries: &[FileEntry], label: &str) 
         result?;
         progress.inc(1);
     }
-    progress.finish_and_clear();
     Ok(count)
 }
